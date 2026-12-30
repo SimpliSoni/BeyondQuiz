@@ -34,6 +34,8 @@ const videoContent = document.getElementById('videoContent');
 // State
 let currentQuiz = null;
 let currentPdfFile = null;
+let progressCache = null; // { attempts, total, fetchedAt }
+const PROGRESS_CACHE_TTL_MS = 30000;
 
 // Make currentPdfId globally accessible via window object
 window.currentPdfId = null;
@@ -433,7 +435,8 @@ async function handleQuizSubmit(event) {
         displayScore(result);
         displayFeedback(result.questionFeedback);
         
-        // FIXED: Update stats after quiz submission
+        // Invalidate cached progress and refresh stats with fresh data
+        progressCache = null;
         updateQuickStats();
         
         // FIXED: Scroll to top to show feedback on mobile
@@ -586,8 +589,14 @@ function displayVideoRecommendations(recommendations) {
     `;
 }
 
-// FIXED: Progress Tab Implementation
+// Progress Tab Implementation (reuses fresh in-memory cache for instant tab switches)
 async function loadProgress() {
+    if (progressCache && (Date.now() - progressCache.fetchedAt) < PROGRESS_CACHE_TTL_MS) {
+        displayProgressData(progressCache.attempts, progressCache.total);
+        updateQuickStats(progressCache.attempts, progressCache.total);
+        return;
+    }
+
     showLoading('Loading your progress...');
     try {
         const response = await fetch('/api/progress');
@@ -595,6 +604,11 @@ async function loadProgress() {
         
         if (!response.ok) throw new Error(data.error || 'Failed to load progress');
 
+        progressCache = {
+            attempts: data.attempts,
+            total: data.total,
+            fetchedAt: Date.now(),
+        };
         displayProgressData(data.attempts, data.total);
         updateQuickStats(data.attempts, data.total);
     } catch (error) {
@@ -692,6 +706,11 @@ async function updateQuickStats(attempts = null, totalAttemptsOverride = null) {
             if (!response.ok || !data.attempts) return;
             attempts = data.attempts;
             totalAttemptsOverride = data.total;
+            progressCache = {
+                attempts: data.attempts,
+                total: data.total,
+                fetchedAt: Date.now(),
+            };
         }
 
         const totalQuizzes = typeof totalAttemptsOverride === 'number' ? totalAttemptsOverride : attempts.length;

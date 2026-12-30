@@ -87,7 +87,11 @@ function handleInputKeydown(e) {
 function autoResizeTextarea() {
     const textarea = chatElements.input;
     textarea.style.height = 'auto';
-    textarea.style.height = Math.min(textarea.scrollHeight, 150) + 'px';
+    // Skip setting an explicit height while hidden (e.g. display: none on initial load),
+    // otherwise scrollHeight is 0 and locks the textarea at 0px height.
+    if (textarea.scrollHeight > 0) {
+        textarea.style.height = Math.min(textarea.scrollHeight, 150) + 'px';
+    }
 }
 
 // ============================================

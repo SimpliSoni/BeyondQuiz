@@ -457,7 +457,9 @@
     font-size: 0.9375rem;
     color: var(--text-primary);
     resize: none;
+    min-height: 36px;
     max-height: 150px;
+    padding: 0.375rem 0;
     line-height: 1.5;
     font-family: inherit;
 }

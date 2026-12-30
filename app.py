@@ -1,5 +1,4 @@
 import os
-import uuid
 import json
 import time
 import threading
@@ -10,7 +9,6 @@ from google.genai import types
 from flask import Flask, request, jsonify, render_template
 from pymongo import MongoClient
 from bson import ObjectId
-import PyPDF2
 from dotenv import load_dotenv
 from werkzeug.utils import secure_filename
 import datetime
@@ -22,15 +20,20 @@ app = Flask(__name__)
 
 # --- Configuration ---
 app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024  # 16MB max file size
+if hasattr(app, 'json'):
+    app.json.sort_keys = False  # Skip sorting keys on every JSON response
 
 # --- Gemini AI and MongoDB Setup ---
 model = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 THINKING_LEVEL = os.getenv("GEMINI_THINKING_LEVEL", "low")
-# Use a lightweight model with minimal thinking for fast quiz grading
+# Use lightweight model with minimal thinking for fast grading & video topic extraction
 SCORE_MODEL = os.getenv("GEMINI_SCORE_MODEL", "gemini-3.5-flash-lite")
 SCORE_THINKING_LEVEL = os.getenv("GEMINI_SCORE_THINKING_LEVEL", "minimal")
+VIDEO_MODEL = os.getenv("GEMINI_VIDEO_MODEL", "gemini-3.5-flash-lite")
+VIDEO_THINKING_LEVEL = os.getenv("GEMINI_VIDEO_THINKING_LEVEL", "minimal")
 _BASE_THINKING_CONFIG = types.ThinkingConfig(thinking_level=THINKING_LEVEL)
 _SCORE_THINKING_CONFIG = types.ThinkingConfig(thinking_level=SCORE_THINKING_LEVEL)
+_VIDEO_THINKING_CONFIG = types.ThinkingConfig(thinking_level=VIDEO_THINKING_LEVEL)
 
 QUIZ_CONFIG = types.GenerateContentConfig(
     thinking_config=_BASE_THINKING_CONFIG,
@@ -82,10 +85,14 @@ QUIZ_CONFIG = types.GenerateContentConfig(
 
 CHAT_CONFIG = types.GenerateContentConfig(
     thinking_config=_BASE_THINKING_CONFIG,
+    system_instruction=(
+        "You are a helpful AI teacher. Answer concisely using ONLY the provided document text; "
+        "do not use external knowledge. Cite specific parts of the document when relevant."
+    ),
 )
 
 VIDEO_CONFIG = types.GenerateContentConfig(
-    thinking_config=_BASE_THINKING_CONFIG,
+    thinking_config=_VIDEO_THINKING_CONFIG,
     response_mime_type="application/json",
     response_schema=types.Schema(
         type=types.Type.OBJECT,
@@ -128,11 +135,16 @@ SCORE_CONFIG = types.GenerateContentConfig(
     ),
 )
 
-# Bounded in-memory caches for immutable PDF data (reuses results across warm requests)
+# Bounded in-memory caches for warm requests
 _CACHE_MAX_SIZE = 32
+_PDFS_LIST_CACHE_TTL = 30.0
+_PROGRESS_CACHE_TTL = 15.0
+_PROGRESS_CACHE_LIMIT = 50
 _cache_lock = threading.Lock()
 _pdf_text_cache = OrderedDict()
 _video_recs_cache = OrderedDict()
+_pdfs_list_cache = None  # {"payload": dict, "ts": float}
+_progress_cache = None   # {"attempts": list, "total": int, "ts": float}
 
 
 def _lru_get(cache, key):
@@ -151,12 +163,74 @@ def _lru_set(cache, key, value):
             cache.popitem(last=False)
 
 
+def _get_pdfs_list_cache():
+    with _cache_lock:
+        if _pdfs_list_cache and (time.monotonic() - _pdfs_list_cache["ts"]) < _PDFS_LIST_CACHE_TTL:
+            return _pdfs_list_cache["payload"]
+    return None
+
+
+def _set_pdfs_list_cache(payload):
+    global _pdfs_list_cache
+    with _cache_lock:
+        _pdfs_list_cache = {"payload": payload, "ts": time.monotonic()}
+
+
+def _invalidate_pdfs_list_cache():
+    global _pdfs_list_cache
+    with _cache_lock:
+        _pdfs_list_cache = None
+
+
+def _get_progress_cache(limit):
+    with _cache_lock:
+        if (
+            _progress_cache
+            and limit <= _PROGRESS_CACHE_LIMIT
+            and (time.monotonic() - _progress_cache["ts"]) < _PROGRESS_CACHE_TTL
+        ):
+            return {
+                "attempts": _progress_cache["attempts"][:limit],
+                "total": _progress_cache["total"],
+            }
+    return None
+
+
+def _set_progress_cache(attempts, total):
+    global _progress_cache
+    with _cache_lock:
+        _progress_cache = {
+            "attempts": list(attempts[:_PROGRESS_CACHE_LIMIT]),
+            "total": total,
+            "ts": time.monotonic(),
+        }
+
+
+def _prepend_progress_cache(attempt_doc):
+    global _progress_cache
+    with _cache_lock:
+        if _progress_cache and (time.monotonic() - _progress_cache["ts"]) < _PROGRESS_CACHE_TTL:
+            updated = [attempt_doc] + _progress_cache["attempts"]
+            _progress_cache = {
+                "attempts": updated[:_PROGRESS_CACHE_LIMIT],
+                "total": _progress_cache["total"] + 1,
+                "ts": time.monotonic(),
+            }
+        else:
+            _progress_cache = None
+
+
 def _prepare_text_slices(extracted_text):
     words = extracted_text.split()
+    if len(words) > 1200:
+        # Keep both opening topics and concluding summary while cutting input tokens ~60%
+        video_text = " ".join(words[:800]) + "\n...\n" + " ".join(words[-400:])
+    else:
+        video_text = " ".join(words)
     return {
         "chat": extracted_text[:8000],
-        "quiz": " ".join(words[:4000]),
-        "video": " ".join(words[:3000]),
+        "quiz": " ".join(words[:2500]),
+        "video": video_text,
     }
 
 
@@ -183,6 +257,7 @@ try:
         maxPoolSize=10,
         serverSelectionTimeoutMS=5000,
         connectTimeoutMS=5000,
+        compressors="zlib",
     )
     db = client.school_reviser_db
     pdfs_collection = db.pdfs
@@ -333,36 +408,38 @@ def upload_pdf():
         return jsonify({"error": "Invalid file type. Please upload a PDF."}), 400
 
     try:
+        import PyPDF2
+
         original_filename = secure_filename(file.filename)
         
-        # FIXED: Validate filename length
+        # Validate filename length
         if len(original_filename) > 255:
             return jsonify({"error": "Filename too long"}), 400
 
         # Process the file in-memory without saving to disk
         pdf_reader = PyPDF2.PdfReader(file.stream)
         
-        # FIXED: Limit number of pages to prevent DoS
+        # Limit number of pages to prevent DoS
         max_pages = 100
         num_pages = len(pdf_reader.pages)
         if num_pages > max_pages:
             return jsonify({"error": f"PDF too large. Maximum {max_pages} pages allowed."}), 400
         
-        extracted_text = ""
+        # Limit total text length and stop extracting early once reached
+        max_text_length = 500000  # 500KB of text
+        chunks = []
+        total_chars = 0
         for i, page in enumerate(pdf_reader.pages):
-            if i >= max_pages:
+            if i >= max_pages or total_chars >= max_text_length:
                 break
             page_text = page.extract_text()
             if page_text:
-                extracted_text += page_text + "\n"
+                chunks.append(page_text)
+                total_chars += len(page_text) + 1
 
+        extracted_text = "\n".join(chunks)[:max_text_length]
         if not extracted_text.strip():
             return jsonify({"error": "Could not extract text from PDF. The file may be image-based or corrupted."}), 400
-
-        # FIXED: Limit total text length to prevent storage issues
-        max_text_length = 500000  # 500KB of text
-        if len(extracted_text) > max_text_length:
-            extracted_text = extracted_text[:max_text_length]
 
         pdf_doc = {
             "filename": original_filename,
@@ -373,6 +450,7 @@ def upload_pdf():
         result = pdfs_collection.insert_one(pdf_doc)
         pdf_id_str = str(result.inserted_id)
         _lru_set(_pdf_text_cache, pdf_id_str, _prepare_text_slices(extracted_text))
+        _invalidate_pdfs_list_cache()
 
         return jsonify({
             "success": True,
@@ -380,9 +458,9 @@ def upload_pdf():
             "pdf_id": pdf_id_str
         }), 201
         
-    except PyPDF2.errors.PdfReadError:
-        return jsonify({"error": "Invalid or corrupted PDF file."}), 400
     except Exception as e:
+        if type(e).__name__ == "PdfReadError":
+            return jsonify({"error": "Invalid or corrupted PDF file."}), 400
         print(f"Upload error: {e}")
         return jsonify({"error": f"Failed to process PDF: {str(e)}"}), 500
 
@@ -391,12 +469,15 @@ def upload_pdf():
 def get_pdfs():
     """Get list of all uploaded PDFs"""
     try:
-        # FIXED: Add pagination support
-        page = request.args.get('page', 1, type=int)
-        per_page = request.args.get('per_page', 50, type=int)
-        
-        # Limit per_page to prevent abuse
-        per_page = min(per_page, 100)
+        # Pagination support
+        page = max(1, request.args.get('page', 1, type=int))
+        per_page = max(1, min(request.args.get('per_page', 50, type=int), 100))
+
+        is_default_query = (page == 1 and per_page == 50)
+        if is_default_query:
+            cached = _get_pdfs_list_cache()
+            if cached is not None:
+                return jsonify(cached), 200
         
         skip = (page - 1) * per_page
         
@@ -405,14 +486,22 @@ def get_pdfs():
             {"extracted_text": 0, "video_recommendations": 0}  # Don't return large/unused fields in list
         ).sort("uploaded_at", -1).skip(skip).limit(per_page))
         
-        total = pdfs_collection.estimated_document_count()
+        # Skip a second MongoDB round-trip when the first page isn't full
+        if skip == 0 and len(all_pdfs) < per_page:
+            total = len(all_pdfs)
+        else:
+            total = pdfs_collection.estimated_document_count()
         
-        return jsonify({
+        payload = {
             "pdfs": [serialize_doc(pdf) for pdf in all_pdfs],
             "total": total,
             "page": page,
             "per_page": per_page
-        }), 200
+        }
+        if is_default_query:
+            _set_pdfs_list_cache(payload)
+
+        return jsonify(payload), 200
     except Exception as e:
         print(f"Get PDFs error: {e}")
         return jsonify({"error": f"Failed to retrieve PDFs: {str(e)}"}), 500
@@ -439,7 +528,7 @@ def generate_quiz():
 
         text_content = text_slices["quiz"]
         
-        prompt = f"""Based on this coursebook text, generate a quiz with 2 MCQs (4 options each; copy correctAnswer verbatim from options), 2 SAQs, and 1 LAQ.
+        prompt = f"""Based on this coursebook text, generate 2 MCQs (4 options each; copy correctAnswer verbatim from options), 2 SAQs (concise 1-2 sentence idealAnswer), and 1 LAQ (concise 3-4 sentence idealAnswer).
 
 Text:
 ---
@@ -510,9 +599,7 @@ def handle_chat():
                     elif role == 'ai':
                         history_context += f"\nTeacher: {content}"
         
-        prompt = f"""You are a helpful AI teacher. Answer concisely using ONLY the document text below; do not use external knowledge. Cite specific parts of the document when relevant.
-
-Previous Conversation:
+        prompt = f"""Previous Conversation:
 {history_context if history_context else "None."}
 
 Document Text:
@@ -590,7 +677,7 @@ Text:
 {text_content}
 ---"""
         
-        response = generate_with_retry(model, prompt, config=VIDEO_CONFIG)
+        response = generate_with_retry(VIDEO_MODEL, prompt, config=VIDEO_CONFIG)
         
         try:
             recommendations_data = _parse_json_response(response.text)
@@ -757,13 +844,20 @@ def score_quiz():
 
         # Save to database
         pdf_id_obj = validate_object_id(pdf_id_str) if pdf_id_str else None
-        
-        quiz_attempts_collection.insert_one({
+        attempt_doc = {
             "pdfId": pdf_id_obj,
             "answers": user_answers,
             "score": scoring_result["score"],
             "feedback": scoring_result["overallFeedback"],
             "timestamp": datetime.datetime.utcnow()
+        }
+        insert_res = quiz_attempts_collection.insert_one(attempt_doc)
+        _prepend_progress_cache({
+            "_id": str(insert_res.inserted_id),
+            "pdfId": str(pdf_id_obj) if pdf_id_obj else None,
+            "score": attempt_doc["score"],
+            "feedback": attempt_doc["feedback"],
+            "timestamp": attempt_doc["timestamp"].isoformat(),
         })
 
         return jsonify(scoring_result), 200
@@ -777,17 +871,32 @@ def score_quiz():
 def get_progress():
     """Get user's quiz attempt history and progress"""
     try:
-        # FIXED: Add pagination and limit
-        limit = request.args.get('limit', 50, type=int)
-        limit = min(limit, 100)  # Max 100 attempts
+        # Pagination and limit
+        limit = max(1, min(request.args.get('limit', 50, type=int), 100))
+
+        cached = _get_progress_cache(limit)
+        if cached is not None:
+            return jsonify(cached), 200
         
-        attempts = list(quiz_attempts_collection.find({})
-                       .sort("timestamp", -1)
-                       .limit(limit))
-        total = quiz_attempts_collection.estimated_document_count()
-        
+        fetch_limit = _PROGRESS_CACHE_LIMIT if limit <= _PROGRESS_CACHE_LIMIT else limit
+        # Exclude unused `answers` field to shrink payload and serialization overhead
+        attempts = list(
+            quiz_attempts_collection.find({}, {"answers": 0})
+            .sort("timestamp", -1)
+            .limit(fetch_limit)
+        )
+        # Skip a second MongoDB round-trip when results weren't truncated
+        if len(attempts) < fetch_limit:
+            total = len(attempts)
+        else:
+            total = quiz_attempts_collection.estimated_document_count()
+
+        serialized_attempts = [serialize_doc(attempt) for attempt in attempts]
+        if limit <= _PROGRESS_CACHE_LIMIT:
+            _set_progress_cache(serialized_attempts, total)
+
         return jsonify({
-            "attempts": [serialize_doc(attempt) for attempt in attempts],
+            "attempts": serialized_attempts[:limit],
             "total": total
         }), 200
         
