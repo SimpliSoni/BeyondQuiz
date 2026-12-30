@@ -2,7 +2,7 @@ import os
 import uuid
 import json
 import time
-import google.generativeai as genai
+from google import genai
 from flask import Flask, request, jsonify, render_template
 from pymongo import MongoClient
 from bson import ObjectId
@@ -21,8 +21,8 @@ app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024  # 16MB max file size
 
 # --- Gemini AI and MongoDB Setup ---
 try:
-    genai.configure(api_key=os.getenv("GEMINI_API_KEY"))
-    model = genai.GenerativeModel('gemini-2.5-flash')
+    genai_client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+    model = 'gemini-3.8-flash'
     client = MongoClient(os.getenv("MONGO_URI"))
     db = client.school_reviser_db
     pdfs_collection = db.pdfs
@@ -60,7 +60,7 @@ def generate_with_retry(model, prompt, retries=3, delay=2):
     Calls the Gemini API with exponential backoff retry logic.
     
     Args:
-        model: The Gemini model instance
+        model: The Gemini model name string
         prompt: The prompt to send
         retries: Number of retry attempts
         delay: Initial delay in seconds (doubles with each retry)
@@ -73,7 +73,7 @@ def generate_with_retry(model, prompt, retries=3, delay=2):
     """
     for i in range(retries):
         try:
-            return model.generate_content(prompt)
+            return genai_client.models.generate_content(model=model, contents=prompt)
         except Exception as e:
             if i < retries - 1:
                 wait_time = delay ** (i + 1)

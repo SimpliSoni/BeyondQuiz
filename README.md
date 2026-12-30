@@ -33,7 +33,7 @@ AI-powered quiz generation platform that helps students learn from their courseb
 
 ## Tech Stack
 
-**Backend:** Flask, PyMongo, Google Gemini 2.5 Flash, PyPDF2  
+**Backend:** Flask, PyMongo, Google Gemini 3.8 Flash, PyPDF2  
 **Frontend:** HTML5, CSS3, JavaScript, PDF.js  
 **Database:** MongoDB Atlas  
 **Deployment:** Vercel
@@ -43,7 +43,7 @@ AI-powered quiz generation platform that helps students learn from their courseb
 ## Quick Start
 
 ### Prerequisites
-- Python 3.9+
+- Python 3.11+
 - MongoDB Atlas account
 - Google Gemini API key
 

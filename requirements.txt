@@ -2,5 +2,5 @@ Flask
 pymongo[srv]
 python-dotenv
 PyPDF2
-google-generativeai
+google-genai
 gunicorn
