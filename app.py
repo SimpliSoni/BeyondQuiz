@@ -26,7 +26,11 @@ app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024  # 16MB max file size
 # --- Gemini AI and MongoDB Setup ---
 model = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 THINKING_LEVEL = os.getenv("GEMINI_THINKING_LEVEL", "low")
+# Use a lightweight model with minimal thinking for fast quiz grading
+SCORE_MODEL = os.getenv("GEMINI_SCORE_MODEL", "gemini-3.5-flash-lite")
+SCORE_THINKING_LEVEL = os.getenv("GEMINI_SCORE_THINKING_LEVEL", "minimal")
 _BASE_THINKING_CONFIG = types.ThinkingConfig(thinking_level=THINKING_LEVEL)
+_SCORE_THINKING_CONFIG = types.ThinkingConfig(thinking_level=SCORE_THINKING_LEVEL)
 
 QUIZ_CONFIG = types.GenerateContentConfig(
     thinking_config=_BASE_THINKING_CONFIG,
@@ -103,12 +107,11 @@ VIDEO_CONFIG = types.GenerateContentConfig(
 )
 
 SCORE_CONFIG = types.GenerateContentConfig(
-    thinking_config=_BASE_THINKING_CONFIG,
+    thinking_config=_SCORE_THINKING_CONFIG,
     response_mime_type="application/json",
     response_schema=types.Schema(
         type=types.Type.OBJECT,
         properties={
-            "overallFeedback": types.Schema(type=types.Type.STRING),
             "questionFeedback": types.Schema(
                 type=types.Type.ARRAY,
                 items=types.Schema(
@@ -121,7 +124,7 @@ SCORE_CONFIG = types.GenerateContentConfig(
                 ),
             ),
         },
-        required=["overallFeedback", "questionFeedback"],
+        required=["questionFeedback"],
     ),
 )
 
@@ -532,7 +535,7 @@ Student's Question: "{user_message}" """
 @app.route('/api/recommend-videos', methods=['POST'])
 def recommend_videos():
     """Generate YouTube video recommendations based on PDF content"""
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
     pdf_id = data.get('pdfId')
     
     if not pdf_id:
@@ -554,13 +557,22 @@ def recommend_videos():
             projection["extracted_text"] = 1
 
         pdf_doc = pdfs_collection.find_one({"_id": pdf_id_obj}, projection)
-        if not pdf_doc:
+        # Note: when projection excludes _id and video_recommendations doesn't exist yet,
+        # PyMongo returns {} (falsy) for an existing document and None only when missing.
+        if pdf_doc is None:
             return jsonify({"error": "PDF not found or has no text content."}), 404
 
         stored_recs = pdf_doc.get("video_recommendations")
         if isinstance(stored_recs, list) and stored_recs:
-            _lru_set(_video_recs_cache, cache_key, stored_recs)
-            return jsonify({"recommendations": stored_recs}), 200
+            valid_stored = [
+                r for r in stored_recs
+                if isinstance(r, dict)
+                and str(r.get("title", "")).strip()
+                and str(r.get("url", "")).startswith("https://www.youtube.com/")
+            ]
+            if valid_stored:
+                _lru_set(_video_recs_cache, cache_key, valid_stored)
+                return jsonify({"recommendations": valid_stored}), 200
 
         if text_slices is None:
             if not pdf_doc.get("extracted_text"):
@@ -622,8 +634,8 @@ Text:
 
 @app.route('/api/score-quiz', methods=['POST'])
 def score_quiz():
-    """Score quiz submission using AI evaluation"""
-    data = request.get_json()
+    """Score quiz submission using fast local grading + lightweight AI evaluation"""
+    data = request.get_json(silent=True) or {}
     pdf_id_str = data.get('pdfId')
     quiz_questions = data.get('quizQuestions')
     user_answers = data.get('userAnswers')
@@ -640,6 +652,8 @@ def score_quiz():
     scores = []
     ai_items = []
     ai_positions = []
+    mcq_total = 0
+    mcq_right = 0
     q_num = 1
 
     # Grade MCQs locally to avoid unnecessary LLM tokens and latency
@@ -649,45 +663,58 @@ def score_quiz():
         user_ans = str(user_answers.get(key, "")).strip()
         correct_ans = _resolve_mcq_answer(mcq) if isinstance(mcq, dict) else None
         if correct_ans is not None:
+            mcq_total += 1
             is_right = user_ans.lower() == correct_ans.lower()
+            if is_right:
+                mcq_right += 1
             scores.append(100 if is_right else 0)
             question_feedback.append({
                 "feedback": "Correct! Well done." if is_right else f"Wrong. The right answer is: {correct_ans}."
             })
+        elif not user_ans:
+            scores.append(0)
+            question_feedback.append({"feedback": "No answer provided."})
         else:
             ai_items.append({
-                "type": "MCQ",
-                "question": mcq.get("question", "") if isinstance(mcq, dict) else "",
-                "idealAnswer": mcq.get("correctAnswer", "") if isinstance(mcq, dict) else "",
-                "studentAnswer": user_ans,
+                "q": mcq.get("question", "") if isinstance(mcq, dict) else "",
+                "ideal": mcq.get("correctAnswer", "") if isinstance(mcq, dict) else "",
+                "ans": user_ans,
             })
             ai_positions.append(len(question_feedback))
             question_feedback.append({"feedback": "No feedback returned."})
             scores.append(0)
 
-    for q_type, group in (("SAQ", saqs), ("LAQ", laqs)):
+    for group in (saqs, laqs):
         for item in group:
             key = f"q{q_num}"
             q_num += 1
-            ai_items.append({
-                "type": q_type,
-                "question": item.get("question", "") if isinstance(item, dict) else "",
-                "idealAnswer": item.get("idealAnswer", "") if isinstance(item, dict) else "",
-                "studentAnswer": str(user_answers.get(key, "")).strip(),
-            })
-            ai_positions.append(len(question_feedback))
-            question_feedback.append({"feedback": "No feedback returned."})
-            scores.append(0)
+            user_ans = str(user_answers.get(key, "")).strip()
+            ideal_ans = str(item.get("idealAnswer", "")).strip() if isinstance(item, dict) else ""
+            if not user_ans:
+                scores.append(0)
+                question_feedback.append({"feedback": "No answer provided."})
+            elif ideal_ans and " ".join(user_ans.lower().split()) == " ".join(ideal_ans.lower().split()):
+                scores.append(100)
+                question_feedback.append({"feedback": "Correct! Matches the ideal answer."})
+            else:
+                ai_items.append({
+                    "q": item.get("question", "") if isinstance(item, dict) else "",
+                    "ideal": ideal_ans,
+                    "ans": user_ans,
+                })
+                ai_positions.append(len(question_feedback))
+                question_feedback.append({"feedback": "No feedback returned."})
+                scores.append(0)
     
     try:
-        overall_feedback = "Keep practicing!"
         if ai_items:
-            prompt = f"""Grade each student answer against its ideal answer (score 0-100). Be encouraging, concise, and specific.
-Return questionFeedback in the same order as the items below, plus an encouraging overallFeedback paragraph.
-
-Items:
-{json.dumps(ai_items, separators=(",", ":"))}"""
-            response = generate_with_retry(model, prompt, config=SCORE_CONFIG)
+            prompt = (
+                "Grade each student answer (ans) vs ideal answer (ideal). "
+                "Return questionFeedback in the exact same order: integer score (0-100) "
+                "and one short sentence of feedback (max 20 words).\n"
+                + json.dumps(ai_items, separators=(",", ":"))
+            )
+            response = generate_with_retry(SCORE_MODEL, prompt, config=SCORE_CONFIG)
             try:
                 ai_result = _parse_json_response(response.text)
             except json.JSONDecodeError:
@@ -707,18 +734,21 @@ Items:
                         if fb_text:
                             question_feedback[pos] = {"feedback": fb_text}
 
-            if ai_result.get("overallFeedback"):
-                overall_feedback = str(ai_result["overallFeedback"]).strip()
-        elif scores:
-            pct_preview = round(sum(scores) / len(scores))
-            if pct_preview == 100:
-                overall_feedback = "Perfect score! Great job mastering these questions."
-            elif pct_preview >= 70:
-                overall_feedback = "Solid effort! Review any missed items to reinforce your understanding."
-            else:
-                overall_feedback = "Keep practicing! Review the right answers above and try again."
-
         overall_pct = round(sum(scores) / len(scores)) if scores else 0
+        if overall_pct == 100:
+            summary = "Perfect score! Great job mastering these questions."
+        elif overall_pct >= 80:
+            summary = "Great work! You have a strong grasp of the material."
+        elif overall_pct >= 60:
+            summary = "Solid effort! Review the feedback below to strengthen your answers."
+        else:
+            summary = "Keep practicing! Review the feedback below and try again."
+
+        if mcq_total > 0:
+            overall_feedback = f"You got {mcq_right}/{mcq_total} MCQs right. {summary}"
+        else:
+            overall_feedback = summary
+
         scoring_result = {
             "score": f"{overall_pct}%",
             "overallFeedback": overall_feedback,
@@ -754,8 +784,12 @@ def get_progress():
         attempts = list(quiz_attempts_collection.find({})
                        .sort("timestamp", -1)
                        .limit(limit))
+        total = quiz_attempts_collection.estimated_document_count()
         
-        return jsonify({"attempts": [serialize_doc(attempt) for attempt in attempts]}), 200
+        return jsonify({
+            "attempts": [serialize_doc(attempt) for attempt in attempts],
+            "total": total
+        }), 200
         
     except Exception as e:
         print(f"Get progress error: {e}")

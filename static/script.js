@@ -46,6 +46,7 @@ document.addEventListener('DOMContentLoaded', initializeApp);
 
 function initializeApp() {
     loadPDFs();
+    updateQuickStats();
     setupEventListeners();
     checkTheme();
 }
@@ -139,7 +140,6 @@ async function loadPDFs() {
             option.textContent = pdf.filename;
             pdfSelect.appendChild(option);
         });
-        document.getElementById('totalQuizzes').textContent = data.pdfs.length;
     } catch (error) {
         showToast(`Error loading PDFs: ${error.message}`, 'error');
     }
@@ -512,8 +512,13 @@ async function getYouTubeRecommendations() {
             body: JSON.stringify({ pdfId: window.currentPdfId }),
         });
 
-        const data = await response.json();
-        if (!response.ok) throw new Error(data.error || 'Failed to get recommendations');
+        let data = null;
+        try {
+            data = await response.json();
+        } catch {
+            data = {};
+        }
+        if (!response.ok) throw new Error(data.error || `Failed to get recommendations (HTTP ${response.status})`);
 
         displayVideoRecommendations(data.recommendations);
         videoModal.classList.add('active');
@@ -590,8 +595,8 @@ async function loadProgress() {
         
         if (!response.ok) throw new Error(data.error || 'Failed to load progress');
 
-        displayProgressData(data.attempts);
-        updateQuickStats(data.attempts);
+        displayProgressData(data.attempts, data.total);
+        updateQuickStats(data.attempts, data.total);
     } catch (error) {
         showToast(`Error loading progress: ${error.message}`, 'error');
         console.error('Progress loading error:', error);
@@ -601,7 +606,7 @@ async function loadProgress() {
 }
 
 // FIXED: Better empty state with CTA
-function displayProgressData(attempts) {
+function displayProgressData(attempts, totalAttemptsOverride = null) {
     if (!attempts || attempts.length === 0) {
         attemptsList.innerHTML = `
             <div class="empty-state">
@@ -624,7 +629,7 @@ function displayProgressData(attempts) {
     }
 
     // Calculate statistics
-    const totalAttempts = attempts.length;
+    const totalAttempts = typeof totalAttemptsOverride === 'number' ? totalAttemptsOverride : attempts.length;
     const scores = attempts.map(a => parseFloat(a.score) || 0);
     const avgScore = scores.length > 0 ? (scores.reduce((a, b) => a + b, 0) / scores.length).toFixed(1) : 0;
     
@@ -679,13 +684,20 @@ function displayProgressData(attempts) {
 }
 
 // FIXED: Update quick stats in sidebar (reuses fetched attempts when provided)
-async function updateQuickStats(attempts = null) {
+async function updateQuickStats(attempts = null, totalAttemptsOverride = null) {
     try {
         if (!attempts) {
             const response = await fetch('/api/progress');
             const data = await response.json();
             if (!response.ok || !data.attempts) return;
             attempts = data.attempts;
+            totalAttemptsOverride = data.total;
+        }
+
+        const totalQuizzes = typeof totalAttemptsOverride === 'number' ? totalAttemptsOverride : attempts.length;
+        const totalQuizzesEl = document.getElementById('totalQuizzes');
+        if (totalQuizzesEl) {
+            totalQuizzesEl.textContent = totalQuizzes;
         }
 
         const scores = attempts.map(a => parseFloat(a.score) || 0);
@@ -715,18 +727,33 @@ function hideLoading() {
     loadingOverlay.classList.remove('active');
 }
 
+let toastTimer = null;
 function showToast(message, type = 'info') {
-    toast.textContent = message;
+    const iconMap = {
+        success: 'fa-check-circle',
+        error: 'fa-exclamation-circle',
+        warning: 'fa-exclamation-triangle',
+        info: 'fa-info-circle',
+    };
+    const iconEl = toast.querySelector('.toast-icon');
+    const messageEl = toast.querySelector('.toast-message');
+    if (iconEl) {
+        iconEl.className = `toast-icon fas ${iconMap[type] || iconMap.info}`;
+    }
+    if (messageEl) {
+        messageEl.textContent = message;
+    } else {
+        toast.textContent = message;
+    }
+
     toast.className = `toast ${type}`;
-    toast.style.display = 'block';
-    setTimeout(() => {
-        toast.style.opacity = 1;
-    }, 10);
-    setTimeout(() => {
-        toast.style.opacity = 0;
-        setTimeout(() => {
-            toast.style.display = 'none';
-        }, 300);
+    // Trigger reflow so rapid successive toasts animate cleanly
+    void toast.offsetWidth;
+    toast.classList.add('show');
+
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+        toast.classList.remove('show');
     }, 3000);
 }
 
