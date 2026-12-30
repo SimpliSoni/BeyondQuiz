@@ -591,7 +591,7 @@ async function loadProgress() {
         if (!response.ok) throw new Error(data.error || 'Failed to load progress');
 
         displayProgressData(data.attempts);
-        updateQuickStats();
+        updateQuickStats(data.attempts);
     } catch (error) {
         showToast(`Error loading progress: ${error.message}`, 'error');
         console.error('Progress loading error:', error);
@@ -678,25 +678,27 @@ function displayProgressData(attempts) {
     }).join('');
 }
 
-// FIXED: Update quick stats in sidebar
-async function updateQuickStats() {
+// FIXED: Update quick stats in sidebar (reuses fetched attempts when provided)
+async function updateQuickStats(attempts = null) {
     try {
-        const response = await fetch('/api/progress');
-        const data = await response.json();
+        if (!attempts) {
+            const response = await fetch('/api/progress');
+            const data = await response.json();
+            if (!response.ok || !data.attempts) return;
+            attempts = data.attempts;
+        }
+
+        const scores = attempts.map(a => parseFloat(a.score) || 0);
+        const avgScore = scores.length > 0 ? (scores.reduce((a, b) => a + b, 0) / scores.length).toFixed(0) : 0;
         
-        if (response.ok && data.attempts) {
-            const scores = data.attempts.map(a => parseFloat(a.score) || 0);
-            const avgScore = scores.length > 0 ? (scores.reduce((a, b) => a + b, 0) / scores.length).toFixed(0) : 0;
-            
-            const avgScoreEl = document.getElementById('avgScore');
-            if (avgScoreEl) {
-                avgScoreEl.textContent = `${avgScore}%`;
-                // FIXED: Add subtle animation
-                avgScoreEl.parentElement.style.animation = 'none';
-                setTimeout(() => {
-                    avgScoreEl.parentElement.style.animation = 'fadeIn 0.5s ease';
-                }, 10);
-            }
+        const avgScoreEl = document.getElementById('avgScore');
+        if (avgScoreEl) {
+            avgScoreEl.textContent = `${avgScore}%`;
+            // FIXED: Add subtle animation
+            avgScoreEl.parentElement.style.animation = 'none';
+            setTimeout(() => {
+                avgScoreEl.parentElement.style.animation = 'fadeIn 0.5s ease';
+            }, 10);
         }
     } catch (error) {
         console.error('Error updating quick stats:', error);

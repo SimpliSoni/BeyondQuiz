@@ -2,7 +2,11 @@ import os
 import uuid
 import json
 import time
+import threading
+from collections import OrderedDict
+from urllib.parse import quote_plus
 from google import genai
+from google.genai import types
 from flask import Flask, request, jsonify, render_template
 from pymongo import MongoClient
 from bson import ObjectId
@@ -20,10 +24,163 @@ app = Flask(__name__)
 app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024  # 16MB max file size
 
 # --- Gemini AI and MongoDB Setup ---
+model = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+THINKING_LEVEL = os.getenv("GEMINI_THINKING_LEVEL", "low")
+_BASE_THINKING_CONFIG = types.ThinkingConfig(thinking_level=THINKING_LEVEL)
+
+QUIZ_CONFIG = types.GenerateContentConfig(
+    thinking_config=_BASE_THINKING_CONFIG,
+    response_mime_type="application/json",
+    response_schema=types.Schema(
+        type=types.Type.OBJECT,
+        properties={
+            "mcqs": types.Schema(
+                type=types.Type.ARRAY,
+                items=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={
+                        "question": types.Schema(type=types.Type.STRING),
+                        "options": types.Schema(
+                            type=types.Type.ARRAY,
+                            items=types.Schema(type=types.Type.STRING),
+                        ),
+                        "correctAnswer": types.Schema(type=types.Type.STRING),
+                    },
+                    required=["question", "options", "correctAnswer"],
+                ),
+            ),
+            "saqs": types.Schema(
+                type=types.Type.ARRAY,
+                items=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={
+                        "question": types.Schema(type=types.Type.STRING),
+                        "idealAnswer": types.Schema(type=types.Type.STRING),
+                    },
+                    required=["question", "idealAnswer"],
+                ),
+            ),
+            "laqs": types.Schema(
+                type=types.Type.ARRAY,
+                items=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={
+                        "question": types.Schema(type=types.Type.STRING),
+                        "idealAnswer": types.Schema(type=types.Type.STRING),
+                    },
+                    required=["question", "idealAnswer"],
+                ),
+            ),
+        },
+        required=["mcqs", "saqs", "laqs"],
+    ),
+)
+
+CHAT_CONFIG = types.GenerateContentConfig(
+    thinking_config=_BASE_THINKING_CONFIG,
+)
+
+VIDEO_CONFIG = types.GenerateContentConfig(
+    thinking_config=_BASE_THINKING_CONFIG,
+    response_mime_type="application/json",
+    response_schema=types.Schema(
+        type=types.Type.OBJECT,
+        properties={
+            "recommendations": types.Schema(
+                type=types.Type.ARRAY,
+                items=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={
+                        "title": types.Schema(type=types.Type.STRING),
+                        "searchQuery": types.Schema(type=types.Type.STRING),
+                    },
+                    required=["title", "searchQuery"],
+                ),
+            ),
+        },
+        required=["recommendations"],
+    ),
+)
+
+SCORE_CONFIG = types.GenerateContentConfig(
+    thinking_config=_BASE_THINKING_CONFIG,
+    response_mime_type="application/json",
+    response_schema=types.Schema(
+        type=types.Type.OBJECT,
+        properties={
+            "overallFeedback": types.Schema(type=types.Type.STRING),
+            "questionFeedback": types.Schema(
+                type=types.Type.ARRAY,
+                items=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={
+                        "score": types.Schema(type=types.Type.INTEGER),
+                        "feedback": types.Schema(type=types.Type.STRING),
+                    },
+                    required=["score", "feedback"],
+                ),
+            ),
+        },
+        required=["overallFeedback", "questionFeedback"],
+    ),
+)
+
+# Bounded in-memory caches for immutable PDF data (reuses results across warm requests)
+_CACHE_MAX_SIZE = 32
+_cache_lock = threading.Lock()
+_pdf_text_cache = OrderedDict()
+_video_recs_cache = OrderedDict()
+
+
+def _lru_get(cache, key):
+    with _cache_lock:
+        if key in cache:
+            cache.move_to_end(key)
+            return cache[key]
+    return None
+
+
+def _lru_set(cache, key, value):
+    with _cache_lock:
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > _CACHE_MAX_SIZE:
+            cache.popitem(last=False)
+
+
+def _prepare_text_slices(extracted_text):
+    words = extracted_text.split()
+    return {
+        "chat": extracted_text[:8000],
+        "quiz": " ".join(words[:4000]),
+        "video": " ".join(words[:3000]),
+    }
+
+
+def get_pdf_text_slices(pdf_id_obj):
+    """Return cached pre-truncated text slices for a PDF, fetching from MongoDB on miss."""
+    cache_key = str(pdf_id_obj)
+    cached = _lru_get(_pdf_text_cache, cache_key)
+    if cached is not None:
+        return cached
+
+    pdf_doc = pdfs_collection.find_one({"_id": pdf_id_obj}, {"_id": 0, "extracted_text": 1})
+    if not pdf_doc or not pdf_doc.get("extracted_text"):
+        return None
+
+    slices = _prepare_text_slices(pdf_doc["extracted_text"])
+    _lru_set(_pdf_text_cache, cache_key, slices)
+    return slices
+
+
 try:
     genai_client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
-    model = 'gemini-3.8-flash'
-    client = MongoClient(os.getenv("MONGO_URI"))
+    client = MongoClient(
+        os.getenv("MONGO_URI"),
+        maxPoolSize=10,
+        serverSelectionTimeoutMS=5000,
+        connectTimeoutMS=5000,
+    )
     db = client.school_reviser_db
     pdfs_collection = db.pdfs
     quiz_attempts_collection = db.quiz_attempts
@@ -55,32 +212,90 @@ def serialize_doc(doc):
     return doc
 
 # --- Gemini API Retry Logic ---
-def generate_with_retry(model, prompt, retries=3, delay=2):
+_RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+_RETRYABLE_MARKERS = (
+    "429",
+    "500",
+    "502",
+    "503",
+    "504",
+    "resource_exhausted",
+    "unavailable",
+    "deadline_exceeded",
+    "internal",
+    "timeout",
+    "timed out",
+    "connection reset",
+)
+
+
+def _is_retryable_error(error):
+    if isinstance(error, (TimeoutError, ConnectionError)):
+        return True
+    code = getattr(error, "code", None)
+    if code in _RETRYABLE_STATUS_CODES:
+        return True
+    msg = str(error).lower()
+    return any(marker in msg for marker in _RETRYABLE_MARKERS)
+
+
+def _parse_json_response(text):
+    cleaned = (text or "").strip()
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        cleaned = "\n".join(lines[1:-1] if lines and lines[-1].strip() == "```" else lines[1:]).strip()
+    return json.loads(cleaned)
+
+
+def _resolve_mcq_answer(mcq):
+    """Return the canonical option text for an MCQ, or None if it cannot be matched locally."""
+    correct_ans = str(mcq.get("correctAnswer", "")).strip()
+    options = mcq.get("options") if isinstance(mcq.get("options"), list) else []
+    if not correct_ans:
+        return None
+    for opt in options:
+        opt_str = str(opt).strip()
+        if opt_str.lower() == correct_ans.lower():
+            return opt_str
+    # Handle letter labels like "A" / "B)" / "C."
+    if (len(correct_ans) == 1 or (len(correct_ans) == 2 and correct_ans[1] in ").:")) and correct_ans[0].upper() in "ABCD":
+        idx = ord(correct_ans[0].upper()) - ord("A")
+        if 0 <= idx < len(options):
+            return str(options[idx]).strip()
+    return None
+
+
+def generate_with_retry(model, prompt, retries=3, delay=1, config=None):
     """
-    Calls the Gemini API with exponential backoff retry logic.
+    Calls the Gemini API with exponential backoff retry logic on transient errors.
     
     Args:
         model: The Gemini model name string
         prompt: The prompt to send
         retries: Number of retry attempts
         delay: Initial delay in seconds (doubles with each retry)
+        config: Optional types.GenerateContentConfig instance
     
     Returns:
         The API response
     
     Raises:
-        Exception: If all retries fail
+        Exception: Immediately on non-retryable errors, or after all retries fail
     """
+    kwargs = {"model": model, "contents": prompt}
+    if config is not None:
+        kwargs["config"] = config
+
     for i in range(retries):
         try:
-            return genai_client.models.generate_content(model=model, contents=prompt)
+            return genai_client.models.generate_content(**kwargs)
         except Exception as e:
-            if i < retries - 1:
-                wait_time = delay ** (i + 1)
+            if i < retries - 1 and _is_retryable_error(e):
+                wait_time = delay * (2 ** i)
                 print(f"API call failed (attempt {i+1}/{retries}): {e}. Retrying in {wait_time}s...")
                 time.sleep(wait_time)
             else:
-                print(f"API call failed after {retries} attempts: {e}")
+                print(f"API call failed after {i+1} attempt(s): {e}")
                 raise e
 
 # --- Input Validation Helpers ---
@@ -153,11 +368,13 @@ def upload_pdf():
             "uploaded_at": datetime.datetime.utcnow()
         }
         result = pdfs_collection.insert_one(pdf_doc)
+        pdf_id_str = str(result.inserted_id)
+        _lru_set(_pdf_text_cache, pdf_id_str, _prepare_text_slices(extracted_text))
 
         return jsonify({
             "success": True,
             "message": "File uploaded and processed.",
-            "pdf_id": str(result.inserted_id)
+            "pdf_id": pdf_id_str
         }), 201
         
     except PyPDF2.errors.PdfReadError:
@@ -182,10 +399,10 @@ def get_pdfs():
         
         all_pdfs = list(pdfs_collection.find(
             {},
-            {"extracted_text": 0}  # Don't return full text in list
+            {"extracted_text": 0, "video_recommendations": 0}  # Don't return large/unused fields in list
         ).sort("uploaded_at", -1).skip(skip).limit(per_page))
         
-        total = pdfs_collection.count_documents({})
+        total = pdfs_collection.estimated_document_count()
         
         return jsonify({
             "pdfs": [serialize_doc(pdf) for pdf in all_pdfs],
@@ -213,52 +430,29 @@ def generate_quiz():
         return jsonify({"error": "Invalid PDF ID format."}), 400
 
     try:
-        pdf_doc = pdfs_collection.find_one({"_id": pdf_id_obj})
-        if not pdf_doc or not pdf_doc.get('extracted_text'):
+        text_slices = get_pdf_text_slices(pdf_id_obj)
+        if not text_slices:
             return jsonify({"error": "PDF not found or has no text content."}), 404
 
-        # FIXED: Limit text sent to API to prevent token limit errors
-        text_content = " ".join(pdf_doc['extracted_text'].split()[:4000])
+        text_content = text_slices["quiz"]
         
-        prompt = f"""
-        Based on the text from a coursebook, generate a quiz with 2 MCQs, 2 SAQs, and 1 LAQ.
-        Return ONLY a single valid JSON object with keys "mcqs", "saqs", and "laqs".
-        For MCQs, include "question", "options" (array of 4 options), and "correctAnswer".
-        For SAQs/LAQs, include "question" and "idealAnswer".
+        prompt = f"""Based on this coursebook text, generate a quiz with 2 MCQs (4 options each; copy correctAnswer verbatim from options), 2 SAQs, and 1 LAQ.
 
-        IMPORTANT: 
-        - Return ONLY valid JSON, no markdown formatting, no backticks, no extra text
-        - Ensure all strings are properly escaped
-        - All questions must be based on the provided text
-
-        Text content:
-        ---
-        {text_content}
-        ---
-
-        JSON Response:
-        """
+Text:
+---
+{text_content}
+---"""
         
-        response = generate_with_retry(model, prompt)
-        
-        # FIXED: Better JSON extraction from response
-        cleaned_response = response.text.strip()
-        
-        # Remove markdown code blocks if present
-        if cleaned_response.startswith("```"):
-            lines = cleaned_response.split('\n')
-            cleaned_response = '\n'.join(lines[1:-1] if lines[-1].strip() == "```" else lines[1:])
-        
-        cleaned_response = cleaned_response.replace("```json", "").replace("```", "").strip()
+        response = generate_with_retry(model, prompt, config=QUIZ_CONFIG)
         
         try:
-            quiz_data = json.loads(cleaned_response)
+            quiz_data = _parse_json_response(response.text)
         except json.JSONDecodeError as je:
             print(f"JSON parse error: {je}")
-            print(f"Response was: {cleaned_response[:500]}")
+            print(f"Response was: {(response.text or '')[:500]}")
             return jsonify({"error": "Failed to parse quiz data. Please try again."}), 500
         
-        # FIXED: Validate quiz structure
+        # Validate quiz structure
         if not isinstance(quiz_data.get('mcqs'), list):
             quiz_data['mcqs'] = []
         if not isinstance(quiz_data.get('saqs'), list):
@@ -294,13 +488,13 @@ def handle_chat():
         return jsonify({"error": "Invalid PDF ID."}), 400
 
     try:
-        pdf_doc = pdfs_collection.find_one({"_id": pdf_id_obj})
-        if not pdf_doc or not pdf_doc.get('extracted_text'):
+        text_slices = get_pdf_text_slices(pdf_id_obj)
+        if not text_slices:
             return jsonify({"error": "PDF not found or has no text content."}), 404
         
-        text_content = pdf_doc.get('extracted_text', '')
+        text_content = text_slices["chat"]
         
-        # FIXED: Include conversation history in context
+        # Include recent conversation history in context
         history_context = ""
         if history and isinstance(history, list):
             recent_history = history[-6:]  # Last 6 messages (3 exchanges)
@@ -313,25 +507,19 @@ def handle_chat():
                     elif role == 'ai':
                         history_context += f"\nTeacher: {content}"
         
-        prompt = f"""
-        You are a helpful AI teacher. A student has asked a question about a document they've uploaded.
-        Your task is to provide a clear and concise answer based ONLY on the provided text from the document.
-        Do not use any external knowledge.
+        prompt = f"""You are a helpful AI teacher. Answer concisely using ONLY the document text below; do not use external knowledge. Cite specific parts of the document when relevant.
 
-        Previous Conversation:
-        {history_context if history_context else "No previous conversation."}
+Previous Conversation:
+{history_context if history_context else "None."}
 
-        Full Document Text:
-        ---
-        {text_content[:8000]}
-        ---
+Document Text:
+---
+{text_content}
+---
 
-        Student's Question: "{user_message}"
-
-        Your Answer (be concise, helpful, and cite specific parts of the document when relevant):
-        """
+Student's Question: "{user_message}" """
         
-        response = generate_with_retry(model, prompt)
+        response = generate_with_retry(model, prompt, config=CHAT_CONFIG)
         ai_response = response.text.strip()
 
         return jsonify({"response": ai_response}), 200
@@ -355,64 +543,72 @@ def recommend_videos():
         return jsonify({"error": "Invalid PDF ID."}), 400
     
     try:
-        pdf_doc = pdfs_collection.find_one({"_id": pdf_id_obj})
-        if not pdf_doc or not pdf_doc.get('extracted_text'):
+        cache_key = str(pdf_id_obj)
+        cached_recs = _lru_get(_video_recs_cache, cache_key)
+        if cached_recs is not None:
+            return jsonify({"recommendations": cached_recs}), 200
+
+        text_slices = _lru_get(_pdf_text_cache, cache_key)
+        projection = {"_id": 0, "video_recommendations": 1}
+        if text_slices is None:
+            projection["extracted_text"] = 1
+
+        pdf_doc = pdfs_collection.find_one({"_id": pdf_id_obj}, projection)
+        if not pdf_doc:
             return jsonify({"error": "PDF not found or has no text content."}), 404
+
+        stored_recs = pdf_doc.get("video_recommendations")
+        if isinstance(stored_recs, list) and stored_recs:
+            _lru_set(_video_recs_cache, cache_key, stored_recs)
+            return jsonify({"recommendations": stored_recs}), 200
+
+        if text_slices is None:
+            if not pdf_doc.get("extracted_text"):
+                return jsonify({"error": "PDF not found or has no text content."}), 404
+            text_slices = _prepare_text_slices(pdf_doc["extracted_text"])
+            _lru_set(_pdf_text_cache, cache_key, text_slices)
         
-        text_content = " ".join(pdf_doc['extracted_text'].split()[:3000])
+        text_content = text_slices["video"]
         
-        prompt = f"""
-        You are an expert educational content curator specializing in finding the best YouTube videos for students.
+        prompt = f"""Analyze this educational text and recommend exactly 5 relevant YouTube study topics.
+For each item provide a clear descriptive title and a concise searchQuery.
+
+Text:
+---
+{text_content}
+---"""
         
-        Analyze the following educational text and identify the key topics, concepts, and subject areas covered.
-        Based on this analysis, recommend exactly 5 highly relevant, educational YouTube videos that would help 
-        a student learn more about these topics.
-        
-        For each recommendation, provide:
-        1. A clear, descriptive title for the video topic (not the actual video title, but what the student should search for)
-        2. A YouTube search URL in the format: https://www.youtube.com/results?search_query=YOUR+SEARCH+TERMS
-        
-        Make sure the search terms are specific, educational, and directly related to the content. Use proper URL encoding 
-        (spaces as +, special characters encoded).
-        
-        Return ONLY a valid JSON object with this exact structure (no markdown, no backticks):
-        {{
-          "recommendations": [
-            {{
-              "title": "Clear descriptive title",
-              "url": "https://www.youtube.com/results?search_query=encoded+search+terms"
-            }}
-          ]
-        }}
-        
-        Educational Text Content:
-        ---
-        {text_content}
-        ---
-        
-        JSON Response:
-        """
-        
-        response = generate_with_retry(model, prompt)
-        cleaned_response = response.text.strip().replace("```json", "").replace("```", "").strip()
+        response = generate_with_retry(model, prompt, config=VIDEO_CONFIG)
         
         try:
-            recommendations_data = json.loads(cleaned_response)
+            recommendations_data = _parse_json_response(response.text)
         except json.JSONDecodeError:
-            print(f"Failed to parse video recommendations: {cleaned_response[:500]}")
+            print(f"Failed to parse video recommendations: {(response.text or '')[:500]}")
             return jsonify({"error": "Failed to parse recommendations. Please try again."}), 500
         
-        if "recommendations" not in recommendations_data:
+        if "recommendations" not in recommendations_data or not isinstance(recommendations_data["recommendations"], list):
             return jsonify({"error": "Invalid response format from AI."}), 500
         
-        # FIXED: Validate URLs
         validated_recommendations = []
-        for rec in recommendations_data.get("recommendations", []):
-            if isinstance(rec, dict) and "title" in rec and "url" in rec:
-                url = rec["url"]
-                # Ensure URL is a valid YouTube URL
-                if url.startswith("https://www.youtube.com/"):
-                    validated_recommendations.append(rec)
+        for rec in recommendations_data["recommendations"]:
+            if isinstance(rec, dict):
+                title = str(rec.get("title", "")).strip()
+                search_query = str(rec.get("searchQuery", "")).strip() or title
+                if title:
+                    validated_recommendations.append({
+                        "title": title,
+                        "url": f"https://www.youtube.com/results?search_query={quote_plus(search_query)}",
+                    })
+
+        if validated_recommendations:
+            _lru_set(_video_recs_cache, cache_key, validated_recommendations)
+            try:
+                pdfs_collection.update_one(
+                    {"_id": pdf_id_obj},
+                    {"$set": {"video_recommendations": validated_recommendations}},
+                )
+            except Exception as cache_err:
+                print(f"Failed to persist video recommendations cache: {cache_err}")
         
         return jsonify({"recommendations": validated_recommendations}), 200
         
@@ -432,53 +628,102 @@ def score_quiz():
     quiz_questions = data.get('quizQuestions')
     user_answers = data.get('userAnswers')
     
-    # FIXED: Validate inputs
-    if not quiz_questions or not user_answers:
+    # Validate inputs
+    if not isinstance(quiz_questions, dict) or not isinstance(user_answers, dict) or not quiz_questions or not user_answers:
         return jsonify({"error": "Quiz questions and user answers are required."}), 400
 
-    prompt = f"""
-    Evaluate a student's quiz submission.
-    
-    Quiz Questions & Ideal Answers:
-    ---
-    {json.dumps(quiz_questions, indent=2)}
-    ---
-    
-    Student's Answers:
-    ---
-    {json.dumps(user_answers, indent=2)}
-    ---
-    
-    Return ONLY a single valid JSON object (no markdown, no backticks) with:
-    - "score": overall percentage (e.g., "85%")
-    - "overallFeedback": encouraging feedback paragraph
-    - "questionFeedback": array with feedback for each question in order
-    
-    For each question feedback, provide:
-    - "feedback": specific feedback on their answer (mention if correct/incorrect and why)
-    
-    Be encouraging but honest. If an answer is partially correct, acknowledge what they got right.
-    
-    JSON Response:
-    """
+    mcqs = quiz_questions.get("mcqs") if isinstance(quiz_questions.get("mcqs"), list) else []
+    saqs = quiz_questions.get("saqs") if isinstance(quiz_questions.get("saqs"), list) else []
+    laqs = quiz_questions.get("laqs") if isinstance(quiz_questions.get("laqs"), list) else []
+
+    question_feedback = []
+    scores = []
+    ai_items = []
+    ai_positions = []
+    q_num = 1
+
+    # Grade MCQs locally to avoid unnecessary LLM tokens and latency
+    for mcq in mcqs:
+        key = f"q{q_num}"
+        q_num += 1
+        user_ans = str(user_answers.get(key, "")).strip()
+        correct_ans = _resolve_mcq_answer(mcq) if isinstance(mcq, dict) else None
+        if correct_ans is not None:
+            is_right = user_ans.lower() == correct_ans.lower()
+            scores.append(100 if is_right else 0)
+            question_feedback.append({
+                "feedback": "Correct! Well done." if is_right else f"Wrong. The right answer is: {correct_ans}."
+            })
+        else:
+            ai_items.append({
+                "type": "MCQ",
+                "question": mcq.get("question", "") if isinstance(mcq, dict) else "",
+                "idealAnswer": mcq.get("correctAnswer", "") if isinstance(mcq, dict) else "",
+                "studentAnswer": user_ans,
+            })
+            ai_positions.append(len(question_feedback))
+            question_feedback.append({"feedback": "No feedback returned."})
+            scores.append(0)
+
+    for q_type, group in (("SAQ", saqs), ("LAQ", laqs)):
+        for item in group:
+            key = f"q{q_num}"
+            q_num += 1
+            ai_items.append({
+                "type": q_type,
+                "question": item.get("question", "") if isinstance(item, dict) else "",
+                "idealAnswer": item.get("idealAnswer", "") if isinstance(item, dict) else "",
+                "studentAnswer": str(user_answers.get(key, "")).strip(),
+            })
+            ai_positions.append(len(question_feedback))
+            question_feedback.append({"feedback": "No feedback returned."})
+            scores.append(0)
     
     try:
-        response = generate_with_retry(model, prompt)
-        cleaned_response = response.text.strip().replace("```json", "").replace("```", "").strip()
-        
-        try:
-            scoring_result = json.loads(cleaned_response)
-        except json.JSONDecodeError:
-            print(f"Failed to parse scoring result: {cleaned_response[:500]}")
-            return jsonify({"error": "Failed to parse scoring results. Please try again."}), 500
+        overall_feedback = "Keep practicing!"
+        if ai_items:
+            prompt = f"""Grade each student answer against its ideal answer (score 0-100). Be encouraging, concise, and specific.
+Return questionFeedback in the same order as the items below, plus an encouraging overallFeedback paragraph.
 
-        # FIXED: Validate scoring structure
-        if not isinstance(scoring_result.get('questionFeedback'), list):
-            scoring_result['questionFeedback'] = []
-        if 'score' not in scoring_result:
-            scoring_result['score'] = "0%"
-        if 'overallFeedback' not in scoring_result:
-            scoring_result['overallFeedback'] = "Keep practicing!"
+Items:
+{json.dumps(ai_items, separators=(",", ":"))}"""
+            response = generate_with_retry(model, prompt, config=SCORE_CONFIG)
+            try:
+                ai_result = _parse_json_response(response.text)
+            except json.JSONDecodeError:
+                print(f"Failed to parse scoring result: {(response.text or '')[:500]}")
+                return jsonify({"error": "Failed to parse scoring results. Please try again."}), 500
+
+            ai_feedback_list = ai_result.get("questionFeedback")
+            if isinstance(ai_feedback_list, list):
+                for idx, pos in enumerate(ai_positions):
+                    if idx < len(ai_feedback_list) and isinstance(ai_feedback_list[idx], dict):
+                        raw_score = ai_feedback_list[idx].get("score", 0)
+                        try:
+                            scores[pos] = max(0, min(100, int(round(float(raw_score)))))
+                        except (TypeError, ValueError):
+                            scores[pos] = 0
+                        fb_text = str(ai_feedback_list[idx].get("feedback", "")).strip()
+                        if fb_text:
+                            question_feedback[pos] = {"feedback": fb_text}
+
+            if ai_result.get("overallFeedback"):
+                overall_feedback = str(ai_result["overallFeedback"]).strip()
+        elif scores:
+            pct_preview = round(sum(scores) / len(scores))
+            if pct_preview == 100:
+                overall_feedback = "Perfect score! Great job mastering these questions."
+            elif pct_preview >= 70:
+                overall_feedback = "Solid effort! Review any missed items to reinforce your understanding."
+            else:
+                overall_feedback = "Keep practicing! Review the right answers above and try again."
+
+        overall_pct = round(sum(scores) / len(scores)) if scores else 0
+        scoring_result = {
+            "score": f"{overall_pct}%",
+            "overallFeedback": overall_feedback,
+            "questionFeedback": question_feedback,
+        }
 
         # Save to database
         pdf_id_obj = validate_object_id(pdf_id_str) if pdf_id_str else None
@@ -486,8 +731,8 @@ def score_quiz():
         quiz_attempts_collection.insert_one({
             "pdfId": pdf_id_obj,
             "answers": user_answers,
-            "score": scoring_result.get("score"),
-            "feedback": scoring_result.get("overallFeedback"),
+            "score": scoring_result["score"],
+            "feedback": scoring_result["overallFeedback"],
             "timestamp": datetime.datetime.utcnow()
         })
 
